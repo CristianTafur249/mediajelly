@@ -4,6 +4,11 @@ Registro de cambios del proyecto MediaJelly, un servidor multimedia automatizado
 
 ## [Sin publicar]
 
+### Bot de Telegram
+
+- **Menú de comandos**: al arrancar, el bot registra sus comandos en el botón «Menú» de Telegram (`/status`, `/organize`, `/recibidos`, `/pendientes`, `/completados`, `/errores`, `/subtitulos`, `/disco`, `/cancel`, `/ayuda`). `/ayuda` sale de la misma lista. Si Telegram no responde, el bot sigue funcionando sin menú.
+- **Más formatos de temporada y episodio**: el auto-organizado reconoce nombres como `Season 2 Episodio 11`, `Temporada 2 Capítulo 11`, `2nd Season Episode 11`, `Segunda Temporada Episodio 11`, `Season 2 - 11` y `T2E11`. Los nombres con parte (`Season 3 Part 2`) o sin temporada quedan en `/organize` para confirmar la numeración.
+
 ### Subtítulos con idioma, verificación y audio desfasado
 
 - **Idioma en el nombre del subtítulo**: Whisper y las pistas incrustadas guardan `{video}.{idioma}.srt` (`.ja.srt`, `.en.srt`). Si ya es español queda solo `.es.srt`, sin el `.srt` duplicado que Jellyfin mostraba como «Desconocido». El traductor encuentra los `.{idioma}.srt` sin traducir y no los vuelve a transcribir.

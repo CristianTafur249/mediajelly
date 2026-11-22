@@ -59,7 +59,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Deque, Dict, List, Optional
 
-from telethon import TelegramClient, events, Button
+from telethon import Button, TelegramClient, events, functions, types
 from telethon.errors import QueryIdInvalidError
 
 from mediajelly_emoji import EmojiGenerator
@@ -164,6 +164,21 @@ class UserSession:
     step: str = "idle"
     msg_id: Optional[int] = None
     created_at: float = field(default_factory=time.time)
+
+
+# Comandos del botón "Menú" de Telegram y de /ayuda, en el orden en que se muestran.
+MENU = [
+    ("status", "Resumen global del sistema y procesos"),
+    ("organize", "Clasificar los archivos pendientes en disco"),
+    ("recibidos", "Archivos descargados listos para mover"),
+    ("pendientes", "Cola de compresión en la base de datos"),
+    ("completados", "Total de archivos comprimidos con éxito"),
+    ("errores", "Últimos errores en el pipeline"),
+    ("subtitulos", "Estado de extracción y traducción"),
+    ("disco", "Espacio libre en disco"),
+    ("cancel", "Cancelar la sesión interactiva actual"),
+    ("ayuda", "Lista de comandos"),
+]
 
 
 class MediaJellyTelegramBot(FilenameNormalizerMixin):
@@ -414,10 +429,37 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
     # Coletillas de sitios de streaming/descarga que suelen venir pegadas al
     # título cuando éste se toma del texto posterior al marcador SxxExx.
     _RELEASE_SITE_NOISE_PATTERN = re.compile(
-        r'\b(online|cuevana\s*\d*|repelis(?:plus)?|pelisplus|pelismart|gnula|'
-        r'hdfull|tvplay|ver\s*peliculas?|ver\s*series)\b',
+        r'\b(online(?:\s+en)?|cuevana\s*\d*|repelis(?:plus)?|pelisplus|pelismart|gnula|'
+        r'hdfull|tvplay|ver\s*peliculas?|ver\s*series|animeav1|sub\s*espa[nñ]ol)\b',
         flags=re.IGNORECASE,
     )
+
+    _ORDINALES_TEMPORADA = {
+        "primera": 1, "segunda": 2, "tercera": 3, "cuarta": 4, "quinta": 5,
+        "sexta": 6, "septima": 7, "octava": 8, "novena": 9, "decima": 10,
+        "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+        "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+    }
+    _PALABRA_EPISODIO = r'(?:episodios?|episode|cap[ií]tulos?|chapter|cap|ep)'
+    _TEMPORADA_CORTA_RE = re.compile(r'\bT(\d{1,2})[\s._-]*E(\d{1,4})\b', re.IGNORECASE)
+    _TEMPORADA_RE = re.compile(
+        r'\b(?:(?:season|temporada|temp)[\s._-]*(?P<numero>\d{1,2})\b'
+        r'|(?P<ordinal>\d{1,2})\s*(?:st|nd|rd|th|era|ra|da|do|ta|to|ª|º|°)\s*(?:season|temporada)\b'
+        r'|(?P<palabra>primera|segunda|tercera|cuarta|quinta|sexta|s[eé]ptima|octava|novena|d[eé]cima'
+        r'|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+(?:season|temporada)\b)',
+        re.IGNORECASE,
+    )
+    # La parte cambia la numeración real del episodio: se confirma a mano en /organize.
+    _PARTE_RE = re.compile(r'[\s._:-]*(?:parte?|cour)[\s._-]*(?:\d+|[ivx]+)\b', re.IGNORECASE)
+    # Con guion se descartan años: "Season 2 - 2017" no es el episodio 2017.
+    _EPISODIO_TRAS_TEMPORADA_RE = re.compile(
+        r'(?:[\s._:-]*(?:' + _PALABRA_EPISODIO + r'[\s.#:_-]*|e)|\s*-\s*(?!(?:19|20)\d{2}\b))(\d{1,4})\b',
+        re.IGNORECASE,
+    )
+    _EPISODIO_ANTES_TEMPORADA_RE = re.compile(
+        r'\b' + _PALABRA_EPISODIO + r'[\s.#:_-]*(\d{1,4})[\s._:,-]*$', re.IGNORECASE
+    )
+    _EPISODIO_SOLO_RE = re.compile(r'\b' + _PALABRA_EPISODIO + r'[\s.#:_-]*(\d{1,4})\b', re.IGNORECASE)
 
     def _clean_title_string(self, text: str) -> str:
         text = self._remove_fansub_prefixes(text)
@@ -491,7 +533,63 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
 
             return clean_title, season, episode
 
+        marcador = self._buscar_temporada(text)
+        if marcador:
+            inicio, fin, season, episode = marcador
+            return self._titulo_alrededor(text, inicio, fin), season, episode
+
+        solo_episodio = self._EPISODIO_SOLO_RE.search(text)
+        if solo_episodio:
+            # Puede ser numeración absoluta: sin temporada no se mueve solo.
+            return self._titulo_alrededor(text, solo_episodio.start(), solo_episodio.end()), None, None
+
         return self._clean_title_string(text), None, None
+
+    def _buscar_temporada(self, text: str) -> Optional[tuple]:
+        """Busca temporada y episodio en formatos escritos.
+
+        Args:
+            text: Nombre o caption del archivo.
+
+        Returns:
+            `(inicio, fin, temporada, episodio)`, con episodio `None` si hay una
+            parte o no aparece; `None` si no hay temporada.
+        """
+        corta = self._TEMPORADA_CORTA_RE.search(text)
+        if corta:
+            return corta.start(), corta.end(), int(corta.group(1)), int(corta.group(2))
+
+        temporada = self._TEMPORADA_RE.search(text)
+        if not temporada:
+            return None
+
+        if temporada.group("palabra"):
+            clave = temporada.group("palabra").lower().replace("é", "e")
+            season = self._ORDINALES_TEMPORADA[clave]
+        else:
+            season = int(temporada.group("numero") or temporada.group("ordinal"))
+
+        resto = text[temporada.end():]
+        parte = self._PARTE_RE.match(resto)
+        if parte:
+            return temporada.start(), temporada.end() + parte.end(), season, None
+
+        despues = self._EPISODIO_TRAS_TEMPORADA_RE.match(resto)
+        if despues:
+            return temporada.start(), temporada.end() + despues.end(), season, int(despues.group(1))
+
+        antes = self._EPISODIO_ANTES_TEMPORADA_RE.search(text[:temporada.start()])
+        if antes:
+            return antes.start(), temporada.end(), season, int(antes.group(1))
+
+        return temporada.start(), temporada.end(), season, None
+
+    def _titulo_alrededor(self, text: str, inicio: int, fin: int) -> str:
+        """Toma el título antes del marcador o, si solo hay relleno, el que sigue."""
+        titulo = self._strip_trailing_filler_word(self._clean_title_string(text[:inicio]))
+        if self._is_filler_title(titulo):
+            titulo = self._clean_title_string(self._strip_release_site_noise(text[fin:]))
+        return titulo or self._clean_title_string(text)
 
     # ------------------------------------------------------------------
     # Nuevo método: obtener la raíz según el tipo
@@ -615,7 +713,25 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
             except BaseException:
                 pass
 
+    async def _registrar_menu(self) -> None:
+        """Registra los comandos y el botón «Menú» de Telegram. Si falla, el bot sigue igual."""
+        try:
+            comandos = [types.BotCommand(command=c, description=d) for c, d in MENU]
+            await self.client(functions.bots.SetBotCommandsRequest(
+                scope=types.BotCommandScopeDefault(), lang_code="", commands=comandos))
+            # También para el chat permitido: la app solo refresca el menú de un chat ya abierto
+            # cuando cambian los comandos de ese chat.
+            await self.client(functions.bots.SetBotCommandsRequest(
+                scope=types.BotCommandScopePeer(peer=await self.client.get_input_entity(self.allowed_chat_id)),
+                lang_code="", commands=comandos))
+            # Botón «Menú» junto al campo de texto, con la lista de comandos.
+            await self.client(functions.bots.SetBotMenuButtonRequest(
+                user_id=types.InputUserEmpty(), button=types.BotMenuButtonCommands()))
+        except Exception as e:
+            self.logger.warning(f"No se pudo registrar el menú de comandos: {e}")
+
     async def _init_bot_background(self) -> None:
+        await self._registrar_menu()
         await self._recover_pending_queue()
         await self._start_queue_worker()
 
@@ -920,15 +1036,7 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
 
         msg = (
             f"{EmojiGenerator.rocket()} **MediaJelly Telegram Bot**\n\n"
-            "• /status - Resumen global del sistema y procesos\n"
-            "• /organize - Clasificar los archivos pendientes en disco\n"
-            "• /recibidos - Lista de archivos descargados listos para mover\n"
-            "• /pendientes - Cola de compresión en Base de Datos\n"
-            "• /completados - Total de archivos comprimidos con éxito\n"
-            "• /errores - Últimos errores en el pipeline\n"
-            "• /subtitulos - Estado de extracción y traducción\n"
-            "• /disco - Espacio libre en disco\n"
-            "• /cancel - Cancelar la sesión interactiva actual\n\n"
+            + "".join(f"• /{c} - {d}\n" for c, d in MENU if c != "ayuda") + "\n"
             f"📥 **Cola de descargas (Telegram):** {dl_queue_size}\n"
             f"📂 **Archivos recibidos por organizar:** {rec_files}"
         )
@@ -1220,8 +1328,9 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                 if session.media_type in ("series", "anime_series"):
                     clean_title, season, episode = self._extract_series_info(session.raw_title)
                     session.raw_title = clean_title
-                    if season is not None and episode is not None:
+                    if season is not None:
                         session.season = season
+                    if season is not None and episode is not None:
                         session.episode = episode
 
                 await self._show_folder_confirmation(event.chat_id, session)
@@ -1246,8 +1355,9 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                     await self._show_final_summary(event.chat_id, session)
                 else:
                     session.step = "waiting_season_episode"
+                    sugerencia = f"🔢 **Temporada detectada:** `{session.season}`\n" if session.season else ""
                     await event.edit(
-                        f"📂 **Carpeta seleccionada:** `{selected_folder}`\n\n"
+                        f"📂 **Carpeta seleccionada:** `{selected_folder}`\n{sugerencia}\n"
                         f"Por favor ingresa la **Temporada y Episodio** (ej. `1 5` o `S01E05`):"
                     )
 
