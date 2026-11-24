@@ -382,7 +382,7 @@ class TelegramNotifier:
 
     def has_new_processing(self) -> bool:
         """Verificar si hubo procesamiento nuevo"""
-        success_log = self.scripts_dir / "logs" / "compression-success.log"
+        success_log = self.scripts_dir / "tmp" / "logs" / "compression-success.log"
 
         # Estado actual
         current_pending = 0
@@ -400,7 +400,7 @@ class TelegramNotifier:
             current_completed = 0
 
         if success_log.exists():
-            with open(success_log, "r") as f:
+            with open(success_log, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
                 if lines:
                     current_last_log = lines[-1].strip()

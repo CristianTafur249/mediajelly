@@ -41,7 +41,6 @@ config/*/backup/
 config/*/restore/
 config/*/Sentry/
 scripts/tmp/
-scripts/logs/
 
 # Archivos del sistema
 .DS_Store

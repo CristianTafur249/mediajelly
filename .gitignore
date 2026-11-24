@@ -28,12 +28,9 @@ data/
 
 # Archivos de trabajo temporal
 scripts/tmp/
-scripts/logs/*.log
-scripts/logs/*.log.*
 
 # Mantener estructura de directorios
 !scripts/tmp/.gitkeep
-!scripts/logs/.gitkeep
 
 # Archivos de estado
 scripts/pending-*.txt

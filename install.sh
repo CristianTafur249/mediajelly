@@ -18,7 +18,7 @@ fi
 
 # Crear directorios necesarios
 echo "📁 Creando directorios..."
-mkdir -p scripts/logs scripts/tmp media/Peliculas media/series config
+mkdir -p scripts/tmp/logs media/Peliculas media/series config
 
 # Dar permisos de ejecución a todos los scripts
 echo "🔧 Configurando permisos..."

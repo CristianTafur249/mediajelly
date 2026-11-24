@@ -49,8 +49,8 @@ for dri_device in /dev/dri/renderD128 /dev/dri/card*; do
 done
 
 echo "$(get_gear) Configurando directorios y permisos..."
-mkdir -p /mediajelly/scripts/logs /mediajelly/scripts/tmp /mediajelly/scripts/tmp/logs
-chmod 777 /mediajelly/scripts/logs /mediajelly/scripts/tmp /mediajelly/scripts/tmp/logs
+mkdir -p /mediajelly/scripts/tmp /mediajelly/scripts/tmp/logs
+chmod 777 /mediajelly/scripts/tmp /mediajelly/scripts/tmp/logs
 
 touch /mediajelly/scripts/tmp/logs/cron.log 2>/dev/null || true
 

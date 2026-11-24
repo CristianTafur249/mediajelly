@@ -8,7 +8,7 @@ from logging.handlers import RotatingFileHandler
 from urllib.request import urlopen, Request
 
 # Logging
-LOG_DIR = os.path.join(os.path.dirname(__file__), 'logs')
+LOG_DIR = os.path.join(os.path.dirname(__file__), 'tmp', 'logs')
 os.makedirs(LOG_DIR, exist_ok=True)
 LOG_FILE = os.path.join(LOG_DIR, 'check_transmission_bot_commands.log')
 logger = logging.getLogger('check_transmission_bot_commands')

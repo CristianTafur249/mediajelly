@@ -139,7 +139,7 @@ class MediaJellyPaths:
     @staticmethod
     def get_logs_dir() -> Path:
         """Obtiene el directorio de logs."""
-        return MediaJellyPaths.get_scripts_dir() / "logs"
+        return MediaJellyPaths.get_tmp_dir() / "logs"
 
     @staticmethod
     def get_tmp_dir() -> Path:
@@ -262,7 +262,7 @@ def ensure_directory(directory: Path, create: bool = True) -> bool:
         bool: True si el directorio existe o fue creado, False si no existe y create=False
 
     Example:
-        >>> logs_dir = Path("/mediajelly/scripts/logs")
+        >>> logs_dir = Path("/mediajelly/scripts/tmp/logs")
         >>> ensure_directory(logs_dir)
         True
         >>> logs_dir.exists()

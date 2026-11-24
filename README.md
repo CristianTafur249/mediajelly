@@ -681,7 +681,7 @@ Los siguientes archivos se excluyen del control de versiones:
 
 - `config/telegram.conf` - Credenciales de Telegram
 - `media/*` - Contenido multimedia
-- `scripts/logs/*` - Logs del sistema
+- `scripts/tmp/logs/*` - Logs del sistema
 - `scripts/tmp/*` - Archivos temporales
 
 ## 🐍 Scripts Python del Sistema
@@ -772,7 +772,7 @@ Este proyecto está bajo la Licencia MIT. Ver [LICENSE](LICENSE) para más detal
 
 - Los scripts requieren `ffmpeg` instalado en el sistema anfitrión.
 - Los archivos menores a 1GB solo se renombran y mueven, no se comprimen.
-- Los logs se almacenan en `scripts/logs/`.
+- Los logs se almacenan en `scripts/tmp/logs/`.
 
 ---
 

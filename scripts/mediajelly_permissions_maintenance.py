@@ -25,7 +25,7 @@ def ensure_permissions(logger):
     # Detectar el entorno con rutas centralizadas
     base_dir = MediaJellyPaths.get_base_path()
 
-    critical_dirs = [base_dir / "scripts" / "tmp", base_dir / "scripts" / "logs"]
+    critical_dirs = [base_dir / "scripts" / "tmp", base_dir / "scripts" / "tmp" / "logs"]
 
     success = True
 
