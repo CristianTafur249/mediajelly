@@ -8,6 +8,28 @@ Registro de cambios del proyecto MediaJelly, un servidor multimedia automatizado
 
 - **Menú de comandos**: al arrancar, el bot registra sus comandos en el botón «Menú» de Telegram (`/status`, `/organize`, `/recibidos`, `/pendientes`, `/completados`, `/errores`, `/subtitulos`, `/disco`, `/cancel`, `/ayuda`). `/ayuda` sale de la misma lista. Si Telegram no responde, el bot sigue funcionando sin menú.
 - **Más formatos de temporada y episodio**: el auto-organizado reconoce nombres como `Season 2 Episodio 11`, `Temporada 2 Capítulo 11`, `2nd Season Episode 11`, `Segunda Temporada Episodio 11`, `Season 2 - 11` y `T2E11`. Los nombres con parte (`Season 3 Part 2`) o sin temporada quedan en `/organize` para confirmar la numeración.
+- **Subtítulo de temporada en el nombre**: reconoce el episodio en nombres como `Season 2 Arise from the Shadow Episodio 1`. En `/organize`, con la temporada detectada basta escribir el número del episodio.
+- **Reemplazo de episodios**: si el episodio ya existe con otro nombre, el bot compara el audio de ambos con las reglas de idioma y reemplaza el video cuando el nuevo las cumple mejor. Si una pista no trae idioma, lo reconoce del audio con Whisper. En empate, duración distinta o idioma sin resolver, pregunta. El video anterior queda en `media/.trash/reemplazados/`; los `.srt` y el `.nfo` no se tocan y el nuevo toma su nombre.
+- **Descargas con el mismo nombre**: si Telegram entrega el archivo con el nombre recortado y sin episodio (`…_Episodio.mp4`) y el caption sí lo trae, el archivo se guarda con el nombre del caption. Una descarga ya no pisa a otra que espera en `/organize`: se guarda como `… (2)`.
+- **Lista de archivos por organizar**: `/organize` y `/recibidos` muestran los archivos recibidos con un botón cada uno, 8 por página. Cada archivo se puede organizar sin seguir el orden de llegada, volver a parsear desde su nombre, recibir un título escrito a mano (si trae temporada y episodio se organiza solo) o borrarse del disco tras confirmar. Al terminar, cancelar o borrar, el mismo mensaje vuelve a la lista.
+- **Registro de mensajes**: todo lo que el bot y el notificador envían, editan o borran queda en `scripts/tmp/logs/telegram_mensajes.log`, una línea por mensaje. Las ediciones del progreso de descarga no se anotan.
+
+### Notificaciones
+
+- **Resumen de procesamiento con nombres**: el aviso de cada corrida lista los archivos comprimidos y los omitidos (hasta 10 por lista, luego «y N más») e indica cuántos quedaron pospuestos por falta de recursos. Si en la corrida solo hubo omitidos y no hubo errores, no se envía.
+- **Subtítulos sin actividad**: el resumen de traducción de subtítulos solo se envía si hubo extracción, traducción o errores. Ya no llega el aviso diario de «1 archivo analizado» sin cambios.
+- **Nombre del archivo en cada paso de `/organize`**: tipo, subtipo, carpeta, título, «detectando idioma» y error al mover muestran el archivo. La pregunta de reemplazo muestra el nuevo y el existente.
+- **Un mensaje por descarga**: el aviso «en cola» o «recibido» se edita con el progreso y el resultado, en vez de enviar otro mensaje. El progreso muestra el nombre.
+- **Una sola lista `/organize`**: al abrir otra, la anterior pasa a «Lista reemplazada» y sus botones dejan de funcionar. Si hay un archivo moviéndose, se pide esperar.
+- **`/disco`**: si `/media` y `/tmp` están en el mismo disco, se muestran una sola vez. Corregido «Comprensión completada» en `/status`.
+
+### Compresión
+
+- **Latino primero**: si un video trae varias pistas en español, la latina queda como primera pista al comprimir, para que el reproductor la use por defecto. El resto del español se conserva en su orden.
+
+### Mantenimiento
+
+- **Logs solo en `scripts/tmp/logs`**: se elimina la carpeta `scripts/logs`, que quedaba vacía. El resumen del notificador vuelve a leer `compression-success.log` desde `tmp/logs`; antes lo buscaba en `scripts/logs` y no lo encontraba.
 
 ### Subtítulos con idioma, verificación y audio desfasado
 

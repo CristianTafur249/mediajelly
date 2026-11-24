@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -73,8 +74,16 @@ from mediajelly_db import (
 )
 from mediajelly_filename_normalizer import FilenameNormalizerMixin
 from mediajelly_notifier import TelegramNotifier
+from mediajelly_reemplazo import Decision, buscar_episodio, evaluar, guardar_idiomas, reemplazar_video, ruta_libre
+from mediajelly_registro_mensajes import registrar
 
 REQUEST_TIMEOUT = 35
+# Archivos por página en la lista de /organize.
+POR_PAGINA = 8
+# Acciones de la lista de /organize; no dependen de una sesión abierta.
+ACCIONES_LISTA = {"lst", "arch", "rep", "tit", "del", "delok", "org"}
+# Las ediciones de progreso de descarga no van al registro de mensajes.
+PREFIJO_PROGRESO = "⏳ Descargando..."
 MAX_LIST_ITEMS = 15
 MAX_ERROR_ITEMS = 8
 TELEGRAM_MESSAGE_LIMIT = 3500
@@ -148,6 +157,7 @@ class DownloadTask:
     msg_id: int
     default_name: str
     caption: str = ""
+    aviso_id: Optional[int] = None  # Mensaje "en cola"; la descarga lo edita en vez de enviar otro.
 
 
 @dataclass
@@ -164,6 +174,7 @@ class UserSession:
     step: str = "idle"
     msg_id: Optional[int] = None
     created_at: float = field(default_factory=time.time)
+    decision: Optional[Decision] = None
 
 
 # Comandos del botón "Menú" de Telegram y de /ayuda, en el orden en que se muestran.
@@ -215,6 +226,8 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
         self._recovered_already = False
 
         self.sessions: Dict[str, UserSession] = {}
+        # Mensaje de la lista /organize vigente por chat; las anteriores se desactivan.
+        self.listas_activas: Dict[str, int] = {}
         self._background_task: Optional[asyncio.Task] = None
 
         # El cliente se conecta en run_forever(), después de registrar los handlers,
@@ -229,6 +242,36 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
             auto_reconnect=True,
             request_retries=10,
         )
+        self._registrar_envios()
+
+    def _registrar_envios(self) -> None:
+        """Anota en `telegram_mensajes.log` cada mensaje que el bot envía, edita o borra.
+
+        `event.respond`, `event.edit` y `msg.respond` pasan por estos tres métodos del cliente.
+        """
+        enviar, editar, borrar = self.client.send_message, self.client.edit_message, self.client.delete_messages
+
+        async def send_message(entity, *args, **kwargs):
+            msg = await enviar(entity, *args, **kwargs)
+            texto = kwargs.get("message", args[0] if args else "")
+            registrar("bot", "nuevo", texto, getattr(msg, "id", None))
+            return msg
+
+        async def edit_message(entity, *args, **kwargs):
+            msg = await editar(entity, *args, **kwargs)
+            texto = kwargs.get("text", args[1] if len(args) > 1 else "")
+            if not str(texto or "").startswith(PREFIJO_PROGRESO):
+                registrar("bot", "edición", texto, getattr(msg, "id", None))
+            return msg
+
+        async def delete_messages(entity, ids, *args, **kwargs):
+            resultado = await borrar(entity, ids, *args, **kwargs)
+            registrar("bot", "borrado", f"ids {ids}")
+            return resultado
+
+        self.client.send_message = send_message
+        self.client.edit_message = edit_message
+        self.client.delete_messages = delete_messages
 
     def _setup_logging(self) -> logging.Logger:
         logger = logging.getLogger("mediajelly_telegram_bot")
@@ -367,7 +410,8 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                     "chat_id": task.chat_id,
                     "msg_id": task.msg_id,
                     "default_name": task.default_name,
-                    "caption": task.caption
+                    "caption": task.caption,
+                    "aviso_id": task.aviso_id,
                 }
                 for task in self.download_queue_list
             ]
@@ -394,7 +438,8 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                     chat_id=item["chat_id"],
                     msg_id=item["msg_id"],
                     default_name=item["default_name"],
-                    caption=item.get("caption", "")
+                    caption=item.get("caption", ""),
+                    aviso_id=item.get("aviso_id"),
                 )
                 if not any(t.msg_id == task.msg_id and t.chat_id == task.chat_id for t in self.download_queue_list):
                     self.download_queue_list.append(task)
@@ -409,6 +454,13 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
     async def _release_processing(self, chat_id: str) -> None:
         async with self.pending_lock:
             self.processing_chats.discard(chat_id)
+
+    @staticmethod
+    def _cabecera(session: Optional["UserSession"]) -> str:
+        """Línea con el archivo de la sesión; cada paso de /organize la repite para no perder de vista cuál es."""
+        if session is None or session.file_path is None:
+            return ""
+        return f"📁 `{session.file_path.name}`\n\n"
 
     async def _pending_items_for_chat(self, chat_id: str) -> List[PendingItem]:
         async with self.pending_lock:
@@ -582,7 +634,32 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
         if antes:
             return antes.start(), temporada.end(), season, int(antes.group(1))
 
+        # Subtítulo de temporada en medio: "Season 2 Arise from the Shadow Episodio 1".
+        intermedio = self._EPISODIO_SOLO_RE.search(resto)
+        if intermedio and not self._PARTE_RE.search(resto[:intermedio.start()]):
+            return temporada.start(), temporada.end() + intermedio.end(), season, int(intermedio.group(1))
+
         return temporada.start(), temporada.end(), season, None
+
+    @staticmethod
+    def _leer_temporada_episodio(text: str, temporada: Optional[int]) -> Optional[tuple]:
+        """Interpreta `2 1`, `S02E01`, `2x1` o, con temporada detectada, solo el episodio.
+
+        Args:
+            text: Lo que escribió el usuario.
+            temporada: Temporada detectada en el nombre, si la hay.
+
+        Returns:
+            `(temporada, episodio)` o `None` si no se entiende.
+        """
+        limpio = text.strip()
+        par = re.fullmatch(r'(?:S\s*)?(\d{1,2})(?:\s+|\s*[Ex]\s*)(?:E\s*)?(\d{1,4})', limpio, re.IGNORECASE)
+        if par:
+            return int(par.group(1)), int(par.group(2))
+        solo = re.fullmatch(r'E?\s*(\d{1,4})', limpio, re.IGNORECASE)
+        if solo and temporada is not None:
+            return temporada, int(solo.group(1))
+        return None
 
     def _titulo_alrededor(self, text: str, inicio: int, fin: int) -> str:
         """Toma el título antes del marcador o, si solo hay relleno, el que sigue."""
@@ -753,6 +830,47 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
     # ============================================================
     # MODIFICACIÓN: _process_download_task (guardar cola ANTES de procesar)
     # ============================================================
+    def _nombre_local(self, nombre_telegram: Optional[str], task: DownloadTask) -> str:
+        """Nombre en disco; usa el caption si el del archivo perdió el episodio.
+
+        Telegram puede entregar el nombre recortado (`…_Episodio.mp4`), igual en todos
+        los capítulos, mientras el caption conserva el número.
+
+        Args:
+            nombre_telegram: `msg.file.name`, puede ser `None`.
+            task: Tarea con el caption y su título limpio.
+
+        Returns:
+            Nombre de archivo, con extensión.
+        """
+        if not nombre_telegram:
+            return f"{task.default_name}.mp4"
+        original = Path(nombre_telegram)
+        if task.caption and task.default_name and self._extract_series_info(original.stem)[2] is None:
+            if self._extract_series_info(task.caption)[2] is not None:
+                return f"{task.default_name.replace('/', '-')}{original.suffix or '.mp4'}"
+        return nombre_telegram
+
+    def _destino_descarga(self, nombre: str) -> Path:
+        """Ruta en `UPLOAD_DIR` que no pisa un archivo que espera en `/organize`."""
+        destino = UPLOAD_DIR / nombre
+        pendientes = {item.path.resolve() for items in self.pending_uploads.values() for item in items}
+        return ruta_libre(destino) if destino.resolve() in pendientes else destino
+
+    async def _mensaje_estado(self, task: DownloadTask, msg, texto: str):
+        """Mensaje de estado de la descarga: edita el aviso de cola o, si no se puede, responde.
+
+        Así cada archivo deja un solo mensaje en el chat.
+        """
+        if task.aviso_id:
+            try:
+                editado = await self.client.edit_message(task.chat_id, task.aviso_id, texto)
+                if editado:
+                    return editado
+            except Exception as e:
+                self.logger.warning(f"No se pudo editar el aviso {task.aviso_id}: {e}")
+        return await msg.respond(texto)
+
     async def _process_download_task(self, task: DownloadTask) -> bool:
         try:
             msg = await self.client.get_messages(task.chat_id, ids=task.msg_id)
@@ -765,26 +883,27 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
 
         chat_id_str = str(task.chat_id)
         expected_size = msg.file.size
-        base_file_name = msg.file.name or f"{task.default_name}.mp4"
-
-        final_file = UPLOAD_DIR / base_file_name
-        tmp_file = UPLOAD_DIR / f".{base_file_name}.part"
+        nombre = self._nombre_local(msg.file.name, task)
+        final_file = self._destino_descarga(nombre)
+        # Si el nombre cambió, el archivo existente es de otro mensaje y no se reutiliza.
+        ajeno = final_file.name != nombre
+        tmp_file = UPLOAD_DIR / f".{final_file.name}.part"
 
         local_path: Optional[Path] = None
 
-        if final_file.exists() and final_file.stat().st_size == expected_size:
+        if not ajeno and final_file.exists() and final_file.stat().st_size == expected_size:
             local_path = final_file
-            status_msg = await msg.respond(
-                f"ℹ️ El archivo `{final_file.name}` ya se encuentra completo en disco."
+            status_msg = await self._mensaje_estado(
+                task, msg, f"ℹ️ El archivo `{final_file.name}` ya se encuentra completo en disco."
             )
         else:
             final_file.unlink(missing_ok=True)
             tmp_file.unlink(missing_ok=True)
 
-            status_msg = await msg.respond(
-                f"{EmojiGenerator.gear()} Descargando archivo a disco: `{task.default_name}`..."
+            status_msg = await self._mensaje_estado(
+                task, msg, f"{EmojiGenerator.gear()} Descargando archivo a disco: `{task.default_name}`..."
             )
-            downloaded_tmp = await self._download_file(msg, status_msg, tmp_file)
+            downloaded_tmp = await self._download_file(msg, status_msg, tmp_file, task.default_name)
 
             if downloaded_tmp and downloaded_tmp.exists() and downloaded_tmp.stat().st_size == expected_size:
                 try:
@@ -811,15 +930,18 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
         # ==================================================
 
         # Intentar auto-organizar (busca en series y anime)
-        auto_result = await self._try_auto_organize_series(local_path, task.default_name)
+        avisos: List[str] = []
+        auto_result = await self._try_auto_organize_series(local_path, task.default_name, avisos, status_msg)
         if auto_result is not None:
-            dest_file, matched_folder, season, episode, media_type = auto_result
+            dest_file, matched_folder, season, episode, media_type, papelera = auto_result
             type_label = "Serie" if media_type == "series" else "Anime (serie)"
+            reemplazo = f"♻️ **Reemplazó al anterior.** Copia en: `{papelera}`\n" if papelera else ""
             await status_msg.edit(
                 f"{EmojiGenerator.check_mark()} **Auto-organizado automáticamente**\n\n"
                 f"📺 **Serie detectada:** `{matched_folder}` ({type_label}, coincidencia de nombre)\n"
                 f"🔢 **Episodio:** `S{season:02d}E{episode:02d}`\n"
                 f"📂 **Destino:** `{dest_file}`\n"
+                f"{reemplazo}"
                 f"📌 Agregado a la cola de compresión y subtítulos."
             )
             return True
@@ -832,21 +954,60 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
 
         await status_msg.edit(
             f"{EmojiGenerator.check_mark()} **Guardado en disco:** `{local_path.name}`\n"
-            f"📌 **Nombre parseado:** `{task.default_name}`\n\n"
-            f"Usa el comando /organize para clasificarlo."
+            f"📌 **Nombre parseado:** `{task.default_name}`\n"
+            + "".join(f"⚠️ {aviso}\n" for aviso in avisos)
+            + "\nUsa el comando /organize para clasificarlo."
         )
         return True
 
+    async def _auto_reemplazar(
+        self, local_path: Path, existentes: List[Path], datos: tuple, avisos: Optional[List[str]], status_msg
+    ) -> Optional[tuple]:
+        """Reemplaza el episodio existente solo si el nuevo cumple mejor las reglas.
+
+        Args:
+            local_path: Video recibido.
+            existentes: Videos del mismo episodio.
+            datos: `(carpeta, temporada, episodio, tipo)`.
+            avisos: Recibe el motivo si el archivo debe pasar por `/organize`.
+            status_msg: Mensaje de estado de Telegram, si hay.
+
+        Returns:
+            El resultado de `_try_auto_organize_series` o `None` si no se reemplazó.
+        """
+        matched_folder, season, episode, media_type = datos
+        if status_msg:
+            try:
+                await status_msg.edit(f"📁 `{local_path.name}`\n\n🔎 El episodio ya existe. Detectando idioma del audio...")
+            except Exception as e:
+                self.logger.warning(f"No se pudo actualizar el estado: {e}")
+
+        decision = await asyncio.to_thread(evaluar, local_path, existentes, media_type == "anime_series")
+        if decision.accion != "reemplazar":
+            if avisos is not None:
+                avisos.append(decision.motivo)
+            self.logger.info(f"No se reemplaza '{local_path.name}': {decision.motivo}")
+            return None
+
+        dest_file, papelera = await asyncio.to_thread(
+            reemplazar_video, local_path, decision.existente, self.media_dir
+        )
+        add_pending(str(dest_file))
+        guardar_idiomas(dest_file, decision.idiomas)
+        self.logger.info(f"Reemplazado '{dest_file}'; anterior en '{papelera}'. {decision.motivo}")
+        return dest_file, matched_folder, season, episode, media_type, papelera
+
     async def _try_auto_organize_series(
-        self, local_path: Path, default_name: str
+        self, local_path: Path, default_name: str, avisos: Optional[List[str]] = None, status_msg=None
     ) -> Optional[tuple]:
         """
         Evalúa si el archivo recién descargado corresponde inequívocamente a
         un episodio de una serie ya existente en `media/series/` o `media/anime/`,
         y de ser así lo mueve automáticamente sin pasar por el flujo interactivo.
 
-        Devuelve `(dest_file, matched_folder, season, episode, media_type)` si se movió
-        automáticamente, o `None` si el archivo debe dejarse en la cola de
+        Devuelve `(dest_file, matched_folder, season, episode, media_type, papelera)`
+        si se movió automáticamente (`papelera` es el video reemplazado, si hubo
+        uno), o `None` si el archivo debe dejarse en la cola de
         `/organize` para clasificación manual.
         """
         try:
@@ -879,6 +1040,12 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                     # Determinar la raíz correcta para este tipo
                     dest_base = self._get_base_folder(media_type)
                     dest_dir = dest_base / matched_folder / f"Season {season}"
+                    existentes = buscar_episodio(dest_dir, season, episode)
+                    if existentes:
+                        return await self._auto_reemplazar(
+                            local_path, existentes, (matched_folder, season, episode, media_type), avisos, status_msg
+                        )
+
                     ext = local_path.suffix if local_path.suffix else ".mkv"
                     clean_name = f"{matched_folder} - S{season:02d}E{episode:02d}{ext}"
                     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -897,7 +1064,7 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                         f"Auto-organizado '{local_path.name}' -> '{dest_file}' "
                         f"(similitud {ratio:.0%} con carpeta existente '{matched_folder}' en {root})."
                     )
-                    return dest_file, matched_folder, season, episode, media_type
+                    return dest_file, matched_folder, season, episode, media_type, None
 
             # Si hay más de una coincidencia fuerte en diferentes raíces, no se auto-organiza
             # (sería ambiguo) - se deja para clasificación manual.
@@ -930,10 +1097,8 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                 await self._cmd_help(event)
             elif cmd == "/status":
                 await self._cmd_status(event)
-            elif cmd == "/organize":
-                await self._start_organize(event, chat_id_str)
-            elif cmd in ["/pending_files", "/recibidos", "/retry_organize"]:
-                await self._show_pending_files(event, chat_id_str, cmd == "/retry_organize")
+            elif cmd in ["/organize", "/pending_files", "/recibidos", "/retry_organize"]:
+                await self._cmd_organize(event, chat_id_str)
             elif cmd in ["/pendientes", "/cola"]:
                 await self._cmd_pendientes(event)
             elif cmd == "/completados":
@@ -984,19 +1149,25 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
             queue_pos = self.download_queue.qsize()
 
             if queue_pos > 1 or self.current_task is not None:
-                await event.respond(
+                aviso = await event.respond(
                     f"📥 **Archivo en cola de descarga:** `{default_title}`\n"
                     f"📌 Posición en la fila: #{queue_pos + (1 if self.current_task else 0)}"
                 )
             else:
-                await event.respond(f"⏳ Archivo recibido: `{default_title}`. Preparando descarga...")
+                aviso = await event.respond(f"⏳ Archivo recibido: `{default_title}`. Preparando descarga...")
+            # Si el worker ya tomó la tarea, responde con un mensaje propio; no pasa nada.
+            task.aviso_id = getattr(aviso, "id", None)
+            self._save_queue_to_disk()
             return
 
         # Entrada de texto en flujos interactivos
         if chat_id_str in self.sessions:
             session = self.sessions[chat_id_str]
 
-            if session.step == "waiting_title":
+            if session.step == "editando_titulo":
+                await self._titulo_manual(event, chat_id_str, session, text)
+
+            elif session.step == "waiting_title":
                 session.raw_title = self._clean_title_string(text.strip())
                 try:
                     await event.delete()
@@ -1005,19 +1176,9 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                 await self._show_folder_confirmation(chat_id, session)
 
             elif session.step == "waiting_season_episode":
-                match = re.search(r'(?:S?(\d+))?\s*(?:E?(\d+))', text, re.IGNORECASE)
-                parts = text.split()
-                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                    session.season = int(parts[0])
-                    session.episode = int(parts[1])
-                    try:
-                        await event.delete()
-                    except Exception:
-                        pass
-                    await self._show_final_summary(chat_id, session)
-                elif match:
-                    session.season = int(match.group(1)) if match.group(1) else 1
-                    session.episode = int(match.group(2)) if match.group(2) else 1
+                leido = self._leer_temporada_episodio(text, session.season)
+                if leido:
+                    session.season, session.episode = leido
                     try:
                         await event.delete()
                     except Exception:
@@ -1058,7 +1219,7 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
             f"📥 **Descargas de Telegram:** {dl_queue_size} en cola\n"
             f"📂 **Archivos por clasificar (/organize):** {rec_files}\n"
             f"⚙️ **Compresión pendiente (DB):** {num_pending} archivos\n"
-            f"✅ **Comprensión completada:** {num_completed} archivos\n"
+            f"✅ **Compresión completada:** {num_completed} archivos\n"
             f"❌ **Archivos con error:** {num_errors}\n\n"
             f"💾 **Espacio disponible en `/media`:** {free_media_gb:.2f} GB"
         )
@@ -1128,11 +1289,20 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
         await event.respond("\n".join(lines))
 
     async def _cmd_disco(self, event):
-        media_u = shutil.disk_usage(self.media_dir)
-        tmp_u = shutil.disk_usage(self.tmp_dir)
+        await event.respond(self._texto_disco())
 
-        msg = (
-            f"💾 **Espacio en Disco Servidor**\n\n"
+    def _texto_disco(self) -> str:
+        """Espacio de `/media` y `/tmp`; si están en el mismo disco se muestran una sola vez."""
+        media_u = shutil.disk_usage(self.media_dir)
+        texto = "💾 **Espacio en Disco Servidor**\n\n"
+        if os.stat(self.media_dir).st_dev == os.stat(self.tmp_dir).st_dev:
+            return texto + (
+                "📁 **`/media` y `/tmp` (mismo disco):**\n"
+                f"• Libre: {media_u.free / (1024**3):.2f} GB\n"
+                f"• Total: {media_u.total / (1024**3):.2f} GB"
+            )
+        tmp_u = shutil.disk_usage(self.tmp_dir)
+        return texto + (
             f"📁 **`/media` (Biblioteca final):**\n"
             f"• Libre: {media_u.free / (1024**3):.2f} GB\n"
             f"• Total: {media_u.total / (1024**3):.2f} GB\n\n"
@@ -1140,66 +1310,269 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
             f"• Libre: {tmp_u.free / (1024**3):.2f} GB\n"
             f"• Total: {tmp_u.total / (1024**3):.2f} GB"
         )
-        await event.respond(msg)
 
     # ------------------------------------------------------------------
     # Flujo Interactivo (/organize)
     # ------------------------------------------------------------------
 
-    async def _start_organize(self, event, chat_id_str: str):
+    @staticmethod
+    def _id_archivo(ruta: Path) -> str:
+        """Id corto y estable de un archivo pendiente: Telegram limita los botones a 64 bytes."""
+        return hashlib.sha1(str(ruta).encode("utf-8")).hexdigest()[:8]
+
+    @staticmethod
+    def _recortar(texto: str, largo: int) -> str:
+        return texto if len(texto) <= largo else texto[: largo - 1] + "…"
+
+    async def _buscar_pendiente(self, chat_id: str, ident: str) -> Optional[PendingItem]:
         async with self.pending_lock:
-            if chat_id_str in self.processing_chats:
-                await event.respond(f"{EmojiGenerator.warning()} Ya hay un movimiento en proceso, espera a que termine.")
-                return
-            pending_items = self.pending_uploads.get(chat_id_str)
-            pending_item = pending_items[0] if pending_items else None
-            if pending_item:
-                self.processing_chats.add(chat_id_str)
+            for item in self.pending_uploads.get(chat_id, ()):
+                if self._id_archivo(item.path) == ident:
+                    return item
+        return None
 
-        if not pending_item:
-            await event.respond(f"{EmojiGenerator.error()} No hay ningún archivo pendiente por clasificar.")
-            return
-        if not pending_item.path.exists():
-            await self._release_processing(chat_id_str)
-            await event.respond(f"{EmojiGenerator.error()} El primer archivo pendiente ya no existe en disco: `{pending_item.path.name}`.")
-            return
+    def _quitar_de_cola(self, chat_id: str, ruta: Path) -> bool:
+        """Quita `ruta` de la cola y guarda el JSON. Se llama con `pending_lock` tomado.
 
-        default_name = pending_item.parsed_title
+        Returns:
+            True si estaba en la cola.
+        """
+        items = self.pending_uploads.get(chat_id)
+        if not items:
+            return False
+        restantes = deque(item for item in items if item.path != ruta)
+        if len(restantes) == len(items):
+            return False
+        if restantes:
+            self.pending_uploads[chat_id] = restantes
+        else:
+            self.pending_uploads.pop(chat_id, None)
+        self._save_pending_uploads()
+        return True
 
-        # Primera elección: Película o Serie
-        buttons = [
-            [Button.inline("🎬 Película", b"type_movie")],
-            [Button.inline("📺 Serie", b"type_series")],
-            [Button.inline("❌ Cancelar", b"cancel")]
+    async def _vista_lista(self, chat_id: str, pagina: int = 0, aviso: str = "") -> tuple:
+        """Texto y botones de la lista de archivos por organizar.
+
+        Args:
+            chat_id: Chat de la cola.
+            pagina: Página a mostrar; se ajusta si queda fuera de rango.
+            aviso: Resultado de la acción anterior, va arriba de la lista.
+
+        Returns:
+            `(texto, botones)`; `botones` es None si la lista está vacía.
+        """
+        items = await self._pending_items_for_chat(chat_id)
+        encabezado = f"{aviso}\n\n" if aviso else ""
+        if not items:
+            return f"{encabezado}{EmojiGenerator.check_mark()} No hay archivos por organizar.", None
+
+        paginas = (len(items) - 1) // POR_PAGINA + 1
+        pagina = min(max(pagina, 0), paginas - 1)
+        inicio = pagina * POR_PAGINA
+        titulo = f"📋 **Archivos por organizar ({len(items)})**"
+        if paginas > 1:
+            titulo += f" · página {pagina + 1}/{paginas}"
+        lineas = [encabezado + titulo]
+        botones = []
+        for numero, item in enumerate(items[inicio:inicio + POR_PAGINA], inicio + 1):
+            lineas.append(f"{numero}. `{item.path.name}`\n   🏷️ {item.parsed_title}")
+            etiqueta = self._recortar(f"{numero}. {item.parsed_title or item.path.stem}", 60)
+            botones.append([Button.inline(etiqueta, f"arch:{self._id_archivo(item.path)}".encode())])
+        navegacion = []
+        if pagina > 0:
+            navegacion.append(Button.inline("◀️ Anterior", f"lst:{pagina - 1}".encode()))
+        if pagina < paginas - 1:
+            navegacion.append(Button.inline("Siguiente ▶️", f"lst:{pagina + 1}".encode()))
+        if navegacion:
+            botones.append(navegacion)
+        lineas.append("\nElige un archivo para organizarlo, cambiar su título o eliminarlo.")
+        return "\n".join(lineas), botones
+
+    def _vista_ficha(self, item: PendingItem, aviso: str = "") -> tuple:
+        """Texto y botones de un archivo de la lista."""
+        ident = self._id_archivo(item.path)
+        try:
+            tamano = f"{item.path.stat().st_size / 1048576:.0f} MB"
+        except OSError:
+            tamano = "no está en disco"
+        texto = (
+            (f"{aviso}\n\n" if aviso else "")
+            + f"📁 **Archivo:** `{item.path.name}`\n"
+            + f"💾 **Tamaño:** {tamano}\n"
+            + f"🏷️ **Título sugerido:** `{item.parsed_title}`"
+        )
+        botones = [
+            [Button.inline("▶️ Organizar", f"org:{ident}".encode())],
+            [
+                Button.inline("🔄 Volver a parsear", f"rep:{ident}".encode()),
+                Button.inline("✏️ Escribir título", f"tit:{ident}".encode()),
+            ],
+            [Button.inline("🗑️ Eliminar", f"del:{ident}".encode())],
+            [Button.inline("↩️ Lista", b"lst:0")],
         ]
+        return texto, botones
 
-        msg = await event.respond(
-            f"📁 **Archivo:** `{pending_item.path.name}`\n"
-            f"📌 **Título parseado sugerido:** `{default_name}`\n\n"
-            f"¿Qué tipo de contenido es?",
-            buttons=buttons
-        )
+    async def _cmd_organize(self, event, chat_id: str) -> None:
+        """Abre la lista de /organize y desactiva la anterior.
 
-        self.sessions[chat_id_str] = UserSession(
-            file_path=pending_item.path,
-            raw_title=default_name,
-            step="waiting_type",
-            msg_id=msg.id
-        )
+        Dos listas con botones vivos mezclaban la misma sesión en mensajes distintos.
+        """
+        if self._moviendo(chat_id):
+            await event.respond("⏳ Hay un archivo moviéndose en la lista anterior; espera a que termine.")
+            return
+        anterior = self.listas_activas.pop(chat_id, None)
+        if anterior:
+            self._clean_session(chat_id)
+            await self._release_processing(chat_id)
+            try:
+                await self.client.edit_message(
+                    int(chat_id), anterior, "📋 Lista reemplazada por una más reciente.", buttons=None
+                )
+            except Exception as e:
+                self.logger.info(f"No se pudo desactivar la lista {anterior}: {e}")
+        texto, botones = await self._vista_lista(chat_id)
+        nuevo = await event.respond(texto, buttons=botones)
+        if botones and getattr(nuevo, "id", None):
+            self.listas_activas[chat_id] = nuevo.id
 
-    async def _show_pending_files(self, event, chat_id_str: str, retry: bool = False) -> None:
-        pending_items = await self._pending_items_for_chat(chat_id_str)
-        if not pending_items:
-            await event.respond(f"{EmojiGenerator.check_mark()} No hay archivos descargados pendientes de organizar.")
+    def _lista_vieja(self, chat_id: str, message_id: Optional[int]) -> bool:
+        """True si el botón pulsado es de una lista /organize ya reemplazada."""
+        activa = self.listas_activas.get(chat_id)
+        return bool(activa and message_id and message_id != activa)
+
+    def _moviendo(self, chat_id: str) -> bool:
+        sesion = self.sessions.get(chat_id)
+        return bool(sesion and sesion.step == "moviendo")
+
+    async def _callback_lista(self, event, chat_id: str, data: str) -> None:
+        """Acciones de la lista de /organize: ver, volver a parsear, renombrar, eliminar u organizar."""
+        accion, _, valor = data.partition(":")
+        sesion = self.sessions.get(chat_id)
+        if sesion and sesion.step == "editando_titulo":
+            self._clean_session(chat_id)
+
+        if accion == "lst":
+            texto, botones = await self._vista_lista(chat_id, int(valor) if valor.isdigit() else 0)
+            await event.edit(texto, buttons=botones)
             return
 
-        lines = [f"📋 **Archivos recibidos en disco ({len(pending_items)}):**"]
-        for index, item in enumerate(pending_items, 1):
-            lines.append(f"{index}. `{item.path.name}`\n   └ 🏷️ Título sugerido: *{item.parsed_title}*")
+        item = await self._buscar_pendiente(chat_id, valor)
+        if item is None:
+            texto, botones = await self._vista_lista(chat_id, aviso="⚠️ Ese archivo ya no está en la lista.")
+            await event.edit(texto, buttons=botones)
+            return
 
-        await event.respond("\n".join(lines[:MAX_LIST_ITEMS + 1]))
-        if retry:
-            await self._start_organize(event, chat_id_str)
+        if accion == "org":
+            await self._start_organize(event, chat_id, item)
+            return
+        if accion == "tit":
+            self.sessions[chat_id] = UserSession(
+                file_path=item.path, step="editando_titulo", msg_id=event.message_id
+            )
+            await event.edit(
+                f"✏️ Escribe el título de `{item.path.name}`.\n"
+                "Si es un episodio, incluye la temporada y el episodio (`S02E10`) y se organiza solo.",
+                buttons=[[Button.inline("↩️ Volver", f"arch:{valor}".encode())]],
+            )
+            return
+
+        texto, botones = self._vista_ficha(item)
+        if accion == "rep":
+            async with self.pending_lock:
+                item.parsed_title = self._clean_title_string(item.path.stem)
+                self._save_pending_uploads()
+            texto, botones = self._vista_ficha(item, "🔄 Título recalculado desde el nombre del archivo.")
+        elif accion == "del":
+            texto = (
+                f"🗑️ ¿Borrar `{item.path.name}` del disco?\n"
+                "El mensaje sigue en Telegram por si lo quieres reenviar."
+            )
+            botones = [
+                [Button.inline("⚠️ Sí, borrar", f"delok:{valor}".encode())],
+                [Button.inline("↩️ Volver", f"arch:{valor}".encode())],
+            ]
+        elif accion == "delok":
+            if self._moviendo(chat_id) and sesion and sesion.file_path == item.path:
+                texto, botones = self._vista_ficha(item, "⏳ Ese archivo se está moviendo; no se puede borrar ahora.")
+            else:
+                async with self.pending_lock:
+                    self._quitar_de_cola(chat_id, item.path)
+                item.path.unlink(missing_ok=True)
+                self.logger.info(f"Archivo recibido eliminado desde /organize: {item.path.name}")
+                texto, botones = await self._vista_lista(chat_id, aviso=f"🗑️ Eliminado `{item.path.name}`.")
+        await event.edit(texto, buttons=botones)
+
+    async def _titulo_manual(self, event, chat_id: str, session: UserSession, texto: str) -> None:
+        """Guarda el título escrito; si trae temporada y episodio, intenta organizarlo solo."""
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        titulo = self._clean_title_string(texto.strip())
+        async with self.pending_lock:
+            item = next((i for i in self.pending_uploads.get(chat_id, ()) if i.path == session.file_path), None)
+            if item:
+                item.parsed_title = titulo
+                self._save_pending_uploads()
+        chat = int(chat_id)
+        if item is None:
+            texto_lista, botones = await self._vista_lista(chat_id, aviso="⚠️ Ese archivo ya no está en la lista.")
+            await self._update_session_message(chat, texto_lista, botones)
+            self._clean_session(chat_id)
+            return
+
+        aviso = "✏️ Título guardado."
+        _, temporada, episodio = self._extract_series_info(titulo)
+        if temporada is not None and episodio is not None:
+            session.step = "moviendo"
+            await self._update_session_message(chat, f"🔎 Buscando la serie de `{titulo}`...")
+            avisos: List[str] = []
+            resultado = await self._try_auto_organize_series(item.path, titulo, avisos)
+            if resultado:
+                async with self.pending_lock:
+                    self._quitar_de_cola(chat_id, item.path)
+                texto_lista, botones = await self._vista_lista(
+                    chat_id, aviso=f"{EmojiGenerator.success()} Organizado en `{resultado[0]}`."
+                )
+                await self._update_session_message(chat, texto_lista, botones)
+                self._clean_session(chat_id)
+                return
+            motivo = avisos[-1] if avisos else "no hay una carpeta de serie que coincida"
+            aviso = f"✏️ Título guardado, pero no se organizó solo: {motivo}. Usa ▶️ Organizar."
+        texto_ficha, botones = self._vista_ficha(item, aviso)
+        await self._update_session_message(chat, texto_ficha, botones)
+        self._clean_session(chat_id)
+
+    async def _start_organize(self, event, chat_id_str: str, item: PendingItem) -> None:
+        """Empieza a clasificar `item` en el mismo mensaje de la lista."""
+        if self._moviendo(chat_id_str):
+            texto, botones = self._vista_ficha(item, "⏳ Hay un archivo moviéndose; espera a que termine.")
+            await event.edit(texto, buttons=botones)
+            return
+        if not item.path.exists():
+            async with self.pending_lock:
+                self._quitar_de_cola(chat_id_str, item.path)
+            texto, botones = await self._vista_lista(
+                chat_id_str, aviso=f"{EmojiGenerator.error()} `{item.path.name}` ya no está en disco; lo quité."
+            )
+            await event.edit(texto, buttons=botones)
+            return
+
+        async with self.pending_lock:
+            self.processing_chats.add(chat_id_str)
+        self.sessions[chat_id_str] = UserSession(
+            file_path=item.path, raw_title=item.parsed_title, step="waiting_type", msg_id=event.message_id
+        )
+        await event.edit(
+            f"📁 **Archivo:** `{item.path.name}`\n"
+            f"📌 **Título sugerido:** `{item.parsed_title}`\n\n"
+            "¿Qué tipo de contenido es?",
+            buttons=[
+                [Button.inline("🎬 Película", b"type_movie")],
+                [Button.inline("📺 Serie", b"type_series")],
+                [Button.inline("❌ Cancelar", b"cancel")],
+            ],
+        )
 
     async def _show_folder_confirmation(self, chat_id: int, session: UserSession):
         matches = self._find_matching_folders(session.media_type, session.raw_title)
@@ -1212,6 +1585,7 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
 
         if matches:
             text = (
+                f"{self._cabecera(session)}"
                 f"🔎 **Confirmación de Carpeta**\n\n"
                 f"Tipo: `{session.media_type}`\n"
                 f"Nombre sugerido: `{session.raw_title}`\n"
@@ -1224,6 +1598,7 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
             buttons.append([Button.inline(f"🆕 Crear nueva carpeta: \"{session.raw_title}\"", b"use_new")])
         else:
             text = (
+                f"{self._cabecera(session)}"
                 f"📁 **Confirmación de Carpeta**\n\n"
                 f"Tipo: `{session.media_type}`\n"
                 f"Se creará la siguiente carpeta:\n"
@@ -1277,6 +1652,15 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
         chat_id_str = str(event.chat_id)
         data = event.data.decode('utf-8')
 
+        if self._lista_vieja(chat_id_str, getattr(event, "message_id", None)):
+            await self._safe_answer(event, "Esta lista ya no está activa; usa la más reciente.", alert=True)
+            return
+
+        if data.partition(":")[0] in ACCIONES_LISTA:
+            await self._safe_answer(event)
+            await self._callback_lista(event, chat_id_str, data)
+            return
+
         session = self.sessions.get(chat_id_str)
         if not session and data != "cancel":
             await self._safe_answer(event, "Sesión expirada o no encontrada.", alert=True)
@@ -1288,7 +1672,8 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
         if data == "cancel":
             self._clean_session(chat_id_str)
             await self._release_processing(chat_id_str)
-            await event.edit(f"{EmojiGenerator.check_mark()} Omitido este archivo. Pasando al siguiente si existe...")
+            texto, botones = await self._vista_lista(chat_id_str, aviso="↩️ Archivo omitido; sigue en la lista.")
+            await event.edit(texto, buttons=botones)
             return
 
         # Paso 1: elección de tipo base (película o serie)
@@ -1303,14 +1688,14 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                     [Button.inline("🌸 Anime (película)", b"sub_movie_anime")],
                     [Button.inline("❌ Cancelar", b"cancel")]
                 ]
-                await event.edit("¿Es una película normal o de anime?", buttons=buttons)
+                await event.edit(f"{self._cabecera(session)}¿Es una película normal o de anime?", buttons=buttons)
             else:  # series
                 buttons = [
                     [Button.inline("📺 Serie normal", b"sub_series_normal")],
                     [Button.inline("🌸 Anime (serie)", b"sub_series_anime")],
                     [Button.inline("❌ Cancelar", b"cancel")]
                 ]
-                await event.edit("¿Es una serie normal o de anime?", buttons=buttons)
+                await event.edit(f"{self._cabecera(session)}¿Es una serie normal o de anime?", buttons=buttons)
 
         # Paso 2: elección de subtipo (normal o anime)
         elif data in ("sub_movie_normal", "sub_movie_anime", "sub_series_normal", "sub_series_anime"):
@@ -1337,7 +1722,7 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
             else:
                 session.step = "waiting_title"
                 prompt = "🎬 Escribe el TÍTULO de la película:" if session.media_type in ("movie", "anime_movie") else "📺 Escribe el NOMBRE de la serie:"
-                await event.edit(prompt)
+                await event.edit(self._cabecera(session) + prompt)
 
         # Selección de carpeta existente o nueva
         elif data.startswith("use_exist_") or data == "use_new":
@@ -1357,6 +1742,7 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                     session.step = "waiting_season_episode"
                     sugerencia = f"🔢 **Temporada detectada:** `{session.season}`\n" if session.season else ""
                     await event.edit(
+                        f"{self._cabecera(session)}"
                         f"📂 **Carpeta seleccionada:** `{selected_folder}`\n{sugerencia}\n"
                         f"Por favor ingresa la **Temporada y Episodio** (ej. `1 5` o `S01E05`):"
                     )
@@ -1364,17 +1750,62 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
         elif data == "edit_title":
             session.step = "waiting_title"
             prompt = "✏️ Escribe nuevamente el nombre o título correcto:"
-            await event.edit(prompt)
+            await event.edit(self._cabecera(session) + prompt)
 
-        elif data == "confirm_move":
+        elif data == "confirm_move" and session.step == "final_confirm":
+            session.step = "moviendo"  # un doble toque no repite el movimiento
             await self._finalize_move(event, session, chat_id_str)
 
-    async def _finalize_move(self, event, session: UserSession, chat_id_str: str):
+        elif data in ("reemp_si", "reemp_ambos") and session.step == "confirmando_reemplazo":
+            decision = session.decision
+            permitido = decision and (
+                decision.puede_reemplazar if data == "reemp_si" else decision.puede_conservar_ambos
+            )
+            if permitido:
+                session.step = "moviendo"  # un doble toque no repite el movimiento
+                await self._finalize_move(
+                    event, session, chat_id_str, "reemplazar" if data == "reemp_si" else "ambos"
+                )
+
+    async def _preguntar_reemplazo(self, event, session: UserSession, decision: Decision) -> None:
+        """Muestra por qué no se reemplazó solo y las opciones que son seguras."""
+        session.decision = decision
+        session.step = "confirmando_reemplazo"
+        buttons = []
+        if decision.puede_reemplazar:
+            buttons.append([Button.inline("♻️ Reemplazar", b"reemp_si")])
+        if decision.puede_conservar_ambos:
+            buttons.append([Button.inline("📂 Conservar ambos", b"reemp_ambos")])
+        buttons.append([Button.inline("❌ Cancelar", b"cancel")])
+        nuevo = f"\n📥 **Nuevo:** `{session.file_path.name}`" if session.file_path else ""
+        existente = f"\n📄 **Existente:** `{decision.existente.name}`" if decision.existente else ""
+        await event.edit(
+            f"{EmojiGenerator.warning()} **Este episodio ya existe**{nuevo}{existente}\n\n{decision.motivo}",
+            buttons=buttons,
+        )
+
+    async def _finalize_move(
+        self, event, session: UserSession, chat_id_str: str, opcion: Optional[str] = None
+    ):
+        """Mueve el archivo a la biblioteca.
+
+        Args:
+            event: Callback de Telegram.
+            session: Sesión de `/organize`.
+            chat_id_str: Chat de la sesión.
+            opcion: `reemplazar` o `ambos` cuando el usuario ya respondió la pregunta.
+        """
         src = session.file_path
         if not src or not src.exists():
-            await event.edit(f"{EmojiGenerator.error()} El archivo origen ya no existe.")
             self._clean_session(chat_id_str)
             await self._release_processing(chat_id_str)
+            if src:
+                async with self.pending_lock:
+                    self._quitar_de_cola(chat_id_str, src)
+            texto, botones = await self._vista_lista(
+                chat_id_str, aviso=f"{EmojiGenerator.error()} El archivo origen ya no existe."
+            )
+            await event.edit(texto, buttons=botones)
             return
 
         try:
@@ -1393,34 +1824,59 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest_file = dest_dir / clean_name
 
-            if dest_file.exists():
-                await event.edit(f"{EmojiGenerator.warning()} Ya existe un archivo con ese nombre en el destino (`{dest_file.name}`).")
+            decision = session.decision if opcion else None
+            if opcion is None and session.media_type in ("series", "anime_series"):
+                existentes = buscar_episodio(dest_dir, session.season, session.episode)
+                if existentes:
+                    await event.edit(f"{self._cabecera(session)}🔎 El episodio ya existe. Detectando idioma del audio...")
+                    decision = await asyncio.to_thread(
+                        evaluar, src, existentes, session.media_type == "anime_series"
+                    )
+                    if decision.accion != "reemplazar":
+                        await self._preguntar_reemplazo(event, session, decision)
+                        return
+            reemplazar = opcion == "reemplazar" or (decision is not None and decision.accion == "reemplazar")
+            if opcion == "ambos":
+                dest_file = ruta_libre(dest_file)
+
+            if not reemplazar and dest_file.exists():
+                self._clean_session(chat_id_str)
                 await self._release_processing(chat_id_str)
+                texto, botones = await self._vista_lista(
+                    chat_id_str,
+                    aviso=f"{EmojiGenerator.warning()} Ya existe `{dest_file.name}` en el destino; no se movió.",
+                )
+                await event.edit(texto, buttons=botones)
                 return
 
+            papelera = None
             async with self.pending_lock:
-                pending_items = self.pending_uploads.get(chat_id_str)
-                if not pending_items or pending_items[0].path != src:
-                    raise RuntimeError("La cola de pendientes cambió durante la organización")
+                if not any(item.path == src for item in self.pending_uploads.get(chat_id_str, ())):
+                    raise RuntimeError("El archivo ya no está en la lista de pendientes")
 
-                shutil.move(str(src), str(dest_file))
-                pending_items.popleft()
-                if not pending_items:
-                    self.pending_uploads.pop(chat_id_str, None)
-                self._save_pending_uploads()
+                if reemplazar:
+                    dest_file, papelera = await asyncio.to_thread(
+                        reemplazar_video, src, decision.existente, self.media_dir
+                    )
+                else:
+                    shutil.move(str(src), str(dest_file))
+                self._quitar_de_cola(chat_id_str, src)
 
             add_pending(str(dest_file))
+            if decision:
+                guardar_idiomas(dest_file, decision.idiomas)
             self._clean_session(chat_id_str)
             await self._release_processing(chat_id_str)
 
-            await event.edit(
-                f"{EmojiGenerator.success()} **¡Archivo organizado exitosamente!**\n\n"
-                f"📂 **Ubicación:** `{dest_file}`\n"
-                f"📌 Agregado a la cola de compresión y subtítulos."
+            copia = f"\n♻️ Reemplazó al anterior. Copia en: `{papelera}`" if papelera else ""
+            texto, botones = await self._vista_lista(
+                chat_id_str, aviso=f"{EmojiGenerator.success()} Organizado en `{dest_file}`.{copia}"
             )
+            await event.edit(texto, buttons=botones)
         except PermissionError as e:
             blocked = Path(e.filename) if e.filename else None
             self.logger.error(f"Sin permisos moviendo archivo: {e}")
+            self._clean_session(chat_id_str)
             await self._release_processing(chat_id_str)
             await event.edit(
                 f"{EmojiGenerator.error()} **Sin permisos de escritura**\n\n"
@@ -1428,15 +1884,17 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                 f"desde Samba u otro servicio).\n\n"
                 f"Se corrige automáticamente en ≤15 min, o ejecuta en el servidor:\n"
                 f"`sudo chown -R {os.getuid()}:{os.getgid()} \"{blocked.parent if blocked else ''}\"`\n\n"
-                f"Luego usa /retry_organize."
+                f"Luego usa /organize."
             )
         except Exception as e:
             self.logger.error(f"Error moviendo archivo: {e}\n{traceback.format_exc()}")
+            self._clean_session(chat_id_str)
             await self._release_processing(chat_id_str)
-            await event.edit(f"{EmojiGenerator.error()} Error al mover el archivo: {e}")
+            await event.edit(f"{self._cabecera(session)}{EmojiGenerator.error()} Error al mover el archivo: {e}")
 
-    async def _download_file(self, msg, status_msg, target_path: Path) -> Optional[Path]:
+    async def _download_file(self, msg, status_msg, target_path: Path, nombre: str = "") -> Optional[Path]:
         last_update = [0.0]
+        sufijo = f"\n`{nombre}`" if nombre else ""
 
         async def callback(current, total):
             now = time.time()
@@ -1445,7 +1903,9 @@ class MediaJellyTelegramBot(FilenameNormalizerMixin):
                 pct = (current / total) * 100 if total else 0
                 mb_done, mb_total = current / 1048576, total / 1048576
                 try:
-                    await status_msg.edit(f"⏳ Descargando... {pct:.1f}% ({mb_done:.1f} MB / {mb_total:.1f} MB)")
+                    await status_msg.edit(
+                        f"{PREFIJO_PROGRESO} {pct:.1f}% ({mb_done:.1f} MB / {mb_total:.1f} MB){sufijo}"
+                    )
                 except Exception:
                     pass
 

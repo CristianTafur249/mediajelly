@@ -1,5 +1,7 @@
 import asyncio
 import logging
+from collections import deque
+from pathlib import Path
 
 import pytest
 
@@ -34,6 +36,7 @@ def _bot(media_dir=None):
         (f"{SNK} T2E11", SNK, 2, 11),
         (f"{SNK} T02 E11", SNK, 2, 11),
         (f"Episodio 11 Temporada 2 {SNK}", SNK, 2, 11),
+        (f"{SNK} Season 2 Arise from the Shadow Episodio 1 Sub Español Online en - AnimeAV1", SNK, 2, 1),
     ],
 )
 def test_formatos_nuevos(nombre, titulo, temporada, episodio):
@@ -66,6 +69,27 @@ def test_sin_falsos_positivos(nombre):
 def test_parte_conserva_temporada_sin_episodio(parte):
     nombre = f"{SNK} Season 3 {parte} Episodio 1"
     assert _bot()._extract_series_info(nombre) == (SNK, 3, None)
+
+
+def test_parte_tras_subtitulo_no_da_episodio():
+    assert _bot()._extract_series_info(f"{SNK} Season 3 Final Part 2 Episodio 1") == (SNK, 3, None)
+
+
+@pytest.mark.parametrize(
+    "texto, temporada, esperado",
+    [
+        ("2 1", None, (2, 1)),
+        ("S02E01", None, (2, 1)),
+        ("2x1", None, (2, 1)),
+        ("1", 2, (2, 1)),
+        ("12", 2, (2, 12)),
+        ("E12", 2, (2, 12)),
+        ("12", None, None),
+        ("hola", 2, None),
+    ],
+)
+def test_leer_temporada_episodio(texto, temporada, esperado):
+    assert MediaJellyTelegramBot._leer_temporada_episodio(texto, temporada) == esperado
 
 
 def test_anio_tras_guion_no_es_episodio():
@@ -104,3 +128,50 @@ def test_auto_organiza_el_nombre_reportado(tmp_path, monkeypatch):
 def test_no_mueve_parte_ni_episodio_sin_temporada(tmp_path, monkeypatch, nombre):
     origen, resultado, agregados = _organizar(tmp_path, monkeypatch, nombre)
     assert resultado is None and origen.exists() and agregados == []
+
+
+SL = "Ore dake Level Up na Ken"
+SL_CAPTION = f"{SL} Season 2 Arise from the Shadow Episodio 10 Sub Español Online en HD - AnimeAV1"
+SL_RECORTADO = "Ore_dake_Level_Up_na_Ken_Season_2_Arise_from_the_Shadow_Episodio.mp4"
+
+
+def _tarea(caption=""):
+    titulo = _bot()._clean_title_string(caption) if caption else "video_sin_nombre"
+    return modulo.DownloadTask(chat_id=1, msg_id=1, default_name=titulo, caption=caption)
+
+
+def test_nombre_local_usa_el_caption_si_el_archivo_perdio_el_episodio():
+    bot = _bot()
+    nombre = bot._nombre_local(SL_RECORTADO, _tarea(SL_CAPTION))
+    assert nombre.endswith(".mp4") and "Episodio 10" in nombre
+    assert bot._extract_series_info(Path(nombre).stem) == (SL, 2, 10)
+
+
+@pytest.mark.parametrize(
+    "archivo, caption",
+    [(f"{SL} S02E05.mkv", SL_CAPTION), (SL_RECORTADO, ""), (SL_RECORTADO, "Mira este capítulo")],
+)
+def test_nombre_local_respeta_el_original(archivo, caption):
+    assert _bot()._nombre_local(archivo, _tarea(caption)) == archivo
+
+
+def test_destino_descarga_no_pisa_un_pendiente(tmp_path, monkeypatch):
+    monkeypatch.setattr(modulo, "UPLOAD_DIR", tmp_path)
+    bot = _bot()
+    existente = tmp_path / SL_RECORTADO
+    existente.write_bytes(b"episodio 9")
+    bot.pending_uploads = {"1": deque([modulo.PendingItem(path=existente, parsed_title=SL)])}
+
+    destino = bot._destino_descarga(SL_RECORTADO)
+
+    assert destino == tmp_path / SL_RECORTADO.replace(".mp4", " (2).mp4")
+    assert existente.read_bytes() == b"episodio 9"
+
+
+def test_destino_descarga_reutiliza_el_que_no_esta_pendiente(tmp_path, monkeypatch):
+    monkeypatch.setattr(modulo, "UPLOAD_DIR", tmp_path)
+    bot = _bot()
+    bot.pending_uploads = {}
+    (tmp_path / SL_RECORTADO).write_bytes(b"descarga previa")
+
+    assert bot._destino_descarga(SL_RECORTADO) == tmp_path / SL_RECORTADO
