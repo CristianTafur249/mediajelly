@@ -52,11 +52,13 @@ _TRES_A_DOS = {
 # Variantes regionales. El MP4 solo guarda el idioma como ISO 639-2 ("spa") y
 # descarta el título de la pista: la variante va como nombre de la pista
 # (handler_name), que es lo que muestran Jellyfin y el Roku.
+LATINO = "Español (Latinoamérica)"
+
 # (nombre, idiomas ISO de la región, códigos de la etiqueta, palabras del título)
 # Por título, la región solo cuenta si la pista es de ese idioma o no se sabe:
 # una pista "eng" titulada "Spain commentary" no es español de España.
 _REGIONES = (
-    ("Español (Latinoamérica)", {"spa"},
+    (LATINO, {"spa"},
      {"es-419", "es-mx", "es-ar", "es-co", "es-cl", "es-pe", "es-ve", "es-us", "es-la", "spa-lat", "lat"},
      {"latino", "latina", "latinoamérica", "latinoamerica", "latam", "lat", "mexicano", "méxico", "mexico"}),
     ("Español (España)", {"spa"}, {"es-es", "spa-es"}, {"castellano", "castilian", "españa", "espana", "spain"}),
@@ -67,7 +69,7 @@ _REGIONES = (
     ("Français (Canada)", {"fre", "fra"}, {"fr-ca", "fre-ca", "fra-ca"}, {"canadien", "québécois", "quebecois"}),
 )
 # Frases de título que indican la región aunque sus palabras sueltas no basten.
-_FRASES_REGION = {"latin america": "Español (Latinoamérica)", "latin american": "Español (Latinoamérica)"}
+_FRASES_REGION = {"latin america": LATINO, "latin american": LATINO}
 # Nombres que ponen los programas por defecto: no describen la pista.
 _HANDLERS_POR_DEFECTO = re.compile(r"handler|core media|produced by", re.IGNORECASE)
 # Programas de muxing que ponen el nombre del archivo de origen como nombre de
@@ -267,7 +269,7 @@ def planificar_pistas(
 ) -> PlanPistas:
     """Elige las pistas de audio según las reglas acordadas y decide los subtítulos.
 
-    Audio: todas las pistas en español, en su orden. Si no hay, una sola:
+    Audio: todas las pistas en español, el latino primero y el resto en su orden. Si no hay, una sola:
     anime -> la primera japonesa, si no la primera inglesa; el resto -> la
     primera inglesa; si no hay, la pista 0. Cada pista conservada lleva su
     idioma como código ISO 639-2 (idioma_iso: "es-419" -> "spa"); si no se
@@ -285,7 +287,11 @@ def planificar_pistas(
     """
     titulos_audio = titulos_audio or {}
     if audio_espanol:
-        audio = list(audio_espanol)
+        # El latino va primero: es la pista que el reproductor elige por defecto.
+        audio = sorted(
+            audio_espanol,
+            key=lambda i: nombre_pista(audio_languages.get(i), titulos_audio.get(i)) != LATINO,
+        )
     else:
         preferidos = ("jpn", "eng") if es_anime else ("eng",)
         audio = [0]

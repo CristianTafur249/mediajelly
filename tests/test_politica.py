@@ -40,7 +40,7 @@ CASOS_PLAN = [
     ("serie_jpn_eng", {0: "jpn", 1: "eng"}, [], [], False, False, [1], {1: "eng"}, [], False),
     ("serie_sin_eng_pista_0", {0: "fre", 1: "jpn"}, [], [], False, False, [0], {0: "fre"}, [], False),
     ("serie_dos_spa", {0: "spa", 1: "spa", 2: "eng"}, [0, 1], [], False, False, [0, 1], {0: "spa", 1: "spa"}, [], False),
-    ("anime_spa_y_lat", {0: "jpn", 1: "spa", 2: "es-419"}, [1, 2], [], True, False, [1, 2], {1: "spa", 2: "spa"}, [], False),
+    ("anime_spa_y_lat", {0: "jpn", 1: "spa", 2: "es-419"}, [1, 2], [], True, False, [2, 1], {1: "spa", 2: "spa"}, [], False),
     ("espanol_en_su_orden", {0: "eng", 1: "lat", 2: "spa"}, [1, 2], [], False, False, [1, 2], {1: "spa", 2: "spa"}, [], False),
     ("serie_sin_espanol", {0: "eng", 1: "fre"}, [], [], False, False, [0], {0: "eng"}, [], False),
     ("sin_idiomas", {}, [], [2], False, False, [0], {}, [2], False),
@@ -227,6 +227,24 @@ def test_planificar_pistas(caso):
         subtitulos_espanol=exp_subs,
         omitir_subtitulos=exp_omitir,
     )
+
+
+@pytest.mark.parametrize(
+    "langs, titulos, esperado",
+    [
+        ({0: "spa", 1: "spa"}, {1: "Latin America"}, [1, 0]),
+        ({0: "spa", 1: "es-419"}, {}, [1, 0]),
+        ({0: "spa", 1: "spa"}, {0: "Castellano", 1: "Latino 5.1"}, [1, 0]),
+        ({0: "es-419", 1: "spa"}, {}, [0, 1]),
+        ({0: "spa", 1: "spa"}, {}, [0, 1]),
+    ],
+)
+def test_planificar_pistas_latino_primero(langs, titulos, esperado):
+    from mediajelly_politica import planificar_pistas
+
+    plan = planificar_pistas(langs, sorted(langs), [], True, False, titulos_audio=titulos)
+
+    assert plan.audio == esperado
 
 
 def test_planificar_pistas_no_modifica_las_entradas():
@@ -723,7 +741,8 @@ def test_constructores_escriben_idioma_iso(tmp_path, monkeypatch, constructor):
 
     cmd = getattr(proc, constructor)(tmp_path / "e.mkv", tmp_path / "s.mp4", plan.audio, [], plan.idiomas_audio)
 
-    assert _audios_mapeados(cmd) == ([0, 1], {0: "language=spa", 1: "language=spa"})
+    # El latino (es-419) sale primero.
+    assert _audios_mapeados(cmd) == ([1, 0], {0: "language=spa", 1: "language=spa"})
 
 
 @pytest.mark.parametrize("constructor", CONSTRUCTORES)
@@ -837,7 +856,7 @@ def test_plan_lleva_el_nombre_regional_de_las_pistas_conservadas():
         titulos_audio={0: "Castellano", 2: "English"},
     )
 
-    assert plan.audio == [0, 1]
+    assert plan.audio == [1, 0]
     assert plan.idiomas_audio == {0: "spa", 1: "spa"}
     assert plan.nombres_audio == {0: "Español (España)", 1: "Español (Latinoamérica)"}
 
@@ -866,8 +885,9 @@ def test_constructores_escriben_el_nombre_regional(tmp_path, monkeypatch, constr
         cmd = getattr(proc, constructor)(
             entrada, salida, plan.audio, [], plan.idiomas_audio, nombres_audio=plan.nombres_audio)
 
-    assert _audios_mapeados(cmd) == ([0, 1], {0: "language=spa", 1: "language=spa"})
-    assert _nombres_mapeados(cmd) == {0: "Español (España)", 1: "Español (Latinoamérica)"}
+    # El latino (es-419) sale primero.
+    assert _audios_mapeados(cmd) == ([1, 0], {0: "language=spa", 1: "language=spa"})
+    assert _nombres_mapeados(cmd) == {0: "Español (Latinoamérica)", 1: "Español (España)"}
 
 
 @requiere_ffmpeg

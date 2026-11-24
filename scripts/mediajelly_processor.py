@@ -2404,7 +2404,7 @@ class MediaJellyProcessor(FilenameNormalizerMixin, PendingFilesMixin, LanguageDe
         )
 
         # -----------------------------------------------------------------
-        # AUDIO: TODO EL ESPAÑOL; SI NO HAY, UNA SOLA PISTA (ANIME -> JAPONÉS,
+        # AUDIO: TODO EL ESPAÑOL, EL LATINO PRIMERO; SI NO HAY, UNA SOLA PISTA (ANIME -> JAPONÉS,
         # SI NO INGLÉS; RESTO -> INGLÉS; SI NO, LA 0). EN ARCHIVOS GRANDES
         # (>5 GB) O UHD, NINGÚN SUBTÍTULO INCRUSTADO PARA AHORRAR MEMORIA.
         # La decisión vive en mediajelly_politica para que el panel muestre
