@@ -31,6 +31,7 @@ except ImportError:
 
 from mediajelly_emoji import EmojiGenerator
 from mediajelly_utils import MediaJellyPaths
+from mediajelly_registro_mensajes import registrar
 from mediajelly_db import load_progress, get_pending_files, get_all_completed_files
 
 # Importar configuración centralizada
@@ -204,6 +205,7 @@ class TelegramNotifier:
 
             result = response.json()
             if result.get("ok"):
+                registrar("notificador", "nuevo", message, (result.get("result") or {}).get("message_id"))
                 return True
             else:
                 self.logger.error(f"Error en respuesta de Telegram: {result}")
