@@ -48,6 +48,7 @@ except ImportError:
 
 # Constantes
 REQUEST_TIMEOUT = 30  # Timeout para requests HTTP (segundos)
+MAX_NOMBRES_RESUMEN = 10  # Nombres por lista en el resumen de procesamiento
 
 
 class TelegramNotifier:
@@ -478,6 +479,7 @@ class TelegramNotifier:
         message += self._build_processing_stats_section(
             files_processed, files_compressed, files_renamed, files_skipped, progress
         )
+        message += self._build_file_list_section(progress)
         message += self._build_subtitle_info_section(subtitles_translated, subtitles_errors)
         message += self._build_progress_info_section(progress)
         message += self._build_timestamp_section()
@@ -524,6 +526,34 @@ class TelegramNotifier:
             avg_space_saved_mb = avg_space_saved / (1024 * 1024)
             message += f"{EmojiGenerator.chart()} Promedio ahorrado: {avg_space_saved_mb:.1f} MB por archivo\n"
 
+        return message
+
+    @staticmethod
+    def _lista_corta(titulo: str, nombres: List[str], maximo: int = MAX_NOMBRES_RESUMEN) -> str:
+        """Lista con viñetas que se corta en `maximo` nombres; vacía si no hay nombres."""
+        if not nombres:
+            return ""
+        texto = f"\n{titulo}\n" + "".join(f"• {Path(n).stem}\n" for n in nombres[:maximo])
+        if len(nombres) > maximo:
+            texto += f"... y {len(nombres) - maximo} más\n"
+        return texto
+
+    def _build_file_list_section(self, progress: dict) -> str:
+        """Nombres de lo comprimido y lo omitido en la corrida, más los pospuestos.
+
+        Sin nombres el resumen no dice qué archivo cambió ni cuál faltó.
+        """
+        stats = progress.get("stats", {})
+        message = ""
+        pospuestos = stats.get("files_postponed", 0)
+        if pospuestos:
+            message += f"{EmojiGenerator.time()} Pospuestos (sin recursos, se reintentan): {pospuestos}\n"
+        message += self._lista_corta(
+            f"{EmojiGenerator.compression()} Comprimidos:", stats.get("archivos_comprimidos") or []
+        )
+        message += self._lista_corta(
+            f"{EmojiGenerator.next_track()} Omitidos (ya cumplían las reglas):", stats.get("archivos_omitidos") or []
+        )
         return message
 
     def _build_subtitle_info_section(self, subtitles_translated: int, subtitles_errors: int) -> str:
@@ -607,6 +637,15 @@ class TelegramNotifier:
         if files_processed == 0 and not has_processing:
             message = self._build_scan_only_message(files_found, files_new, progress)
             return self.send_long_message(message)
+
+        # Solo omitidos (ya cumplían las reglas) y sin errores: nada cambió en la biblioteca.
+        error_summary = self._get_error_summary()
+        no_spanish_summary = self._get_no_spanish_summary()
+        if status == "success" and files_compressed == 0 and files_renamed == 0 and not (
+            error_summary or no_spanish_summary
+        ):
+            self.logger.info("Sin notificación de procesamiento: ningún archivo cambió en esta corrida")
+            return True
 
         # Hubo procesamiento
         message = self._build_processing_message(
@@ -709,19 +748,19 @@ class TelegramNotifier:
 
         message += f"\n{EmojiGenerator.time()} Completado: {datetime.now().strftime('%H:%M')} ({datetime.now().strftime('%Y-%m-%d')})"
 
-        # Enviar notificación si se procesaron archivos o hubo actividad de traducción
-        has_processed_files = stats.get("total_files", 0) > 0
+        # Solo analizar archivos que ya tienen audio o subtítulos en español no es noticia:
+        # se avisa cuando hubo extracción, traducción o errores.
         has_translation_activity = (
             stats.get("extracted", 0) > 0
             or stats.get("translated", 0) > 0
+            or stats.get("errors", 0) > 0
             or (stats.get("subtitle_check", {}).get("translated_subtitles", 0) > 0)
         )
 
-        if has_processed_files or has_translation_activity:
+        if has_translation_activity:
             return self.send_long_message(message)
-        else:
-            self.logger.info("No se enviaron notificaciones de subtítulos - no hay archivos procesados ni actividad")
-            return True
+        self.logger.info("Sin notificación de subtítulos: no hubo extracción, traducción ni errores")
+        return True
 
     def notify_subtitle_paused(self, stats: dict) -> bool:
         """Notificar el avance de subtítulos cuando el proceso se pausa antes de terminar"""

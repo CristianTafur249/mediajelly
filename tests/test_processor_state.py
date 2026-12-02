@@ -219,6 +219,18 @@ def test_success_result_does_not_touch_processed_files(db, tmp_path):
     assert proc.stats.files_compressed == 1
 
 
+def test_resumen_guarda_los_nombres_de_la_corrida(db, tmp_path):
+    comprimido = _video(tmp_path / "Show S01E09.mkv")
+    omitido = _video(tmp_path / "Show S01E10.mp4")
+    proc = _processor(tmp_path)
+
+    proc._update_stats_from_result({"compressed": True, "renamed": True}, comprimido, [], [])
+    proc._update_stats_from_result({"success": True, "skipped": True}, omitido, [], [])
+
+    assert proc.stats.archivos_comprimidos == ["Show S01E09.mkv"]
+    assert proc.stats.archivos_omitidos == ["Show S01E10.mp4"]
+
+
 def test_processing_left_by_crash_is_recovered(db, tmp_path):
     video = _video(tmp_path / "Show S01E08.mkv")
     rec, _ = mediajelly_db.register(video)

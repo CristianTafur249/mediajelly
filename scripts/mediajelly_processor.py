@@ -267,12 +267,19 @@ class ProcessingStats:
     total_compressed_size: int = 0
     errors: Optional[List[str]] = None
     no_spanish: Optional[List[str]] = None
+    # Nombres de la corrida para el resumen de Telegram.
+    archivos_comprimidos: Optional[List[str]] = None
+    archivos_omitidos: Optional[List[str]] = None
 
     def __post_init__(self):
         if self.errors is None:
             self.errors = []
         if self.no_spanish is None:
             self.no_spanish = []
+        if self.archivos_comprimidos is None:
+            self.archivos_comprimidos = []
+        if self.archivos_omitidos is None:
+            self.archivos_omitidos = []
 
 
 class MediaJellyProcessor(FilenameNormalizerMixin, PendingFilesMixin, LanguageDetectionMixin):
@@ -2989,6 +2996,8 @@ class MediaJellyProcessor(FilenameNormalizerMixin, PendingFilesMixin, LanguageDe
             self.stats.errors = prev_stats["errors"]
         if "no_spanish" in prev_stats:
             self.stats.no_spanish = prev_stats["no_spanish"]
+        self.stats.archivos_comprimidos = prev_stats.get("archivos_comprimidos") or []
+        self.stats.archivos_omitidos = prev_stats.get("archivos_omitidos") or []
 
         return progress_info.get("current_file", 0)
 
@@ -3151,10 +3160,12 @@ class MediaJellyProcessor(FilenameNormalizerMixin, PendingFilesMixin, LanguageDe
         # Actualiza contadores específicos según el resultado
         if result.get("compressed", False):
             self.stats.files_compressed += 1
+            self.stats.archivos_comprimidos.append(file_path.name)
         if result.get("renamed", False):
             self.stats.files_renamed += 1
         if result.get("skipped", False):
             self.stats.files_skipped += 1
+            self.stats.archivos_omitidos.append(file_path.name)
 
         # Maneja errores
         if result.get("error"):
